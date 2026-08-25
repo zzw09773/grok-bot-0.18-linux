@@ -6,8 +6,9 @@ import { isSandUpdateTrack } from "../shared/update-track.js";
 import { isValidIanaTimeZone } from "../shared/timezone.js";
 import { sandWebauthnProxyMirroredEnablement } from "../shared/webauthn-proxy-availability.js";
 import { reportDesktopEdgeFailure } from "./desktop-edge-failures.js";
-import { isSandInferenceProvider } from "../shared/inference-router.js";
+import { canonicalizeSandInferenceProvider, defaultSandInferenceProvider } from "../shared/inference-router.js";
 import { getLocalInferenceCliStatus } from "../shared/node/inference-router-local.js";
+import { probeOpenAiCompatibleRuntime } from "../shared/node/openai-compatible-runtime.js";
 import { isSandBoxRuntime } from "../shared/box-runtime.js";
 import { getLocalDockerStatus, startLocalDockerBox, stopLocalDockerBox } from "./box/local-docker-host-connector.js";
 
@@ -74,6 +75,14 @@ function themeController(deps: MainEdgeDeps) { return required(deps.readThemeCon
 function egressController(deps: MainEdgeDeps) { return required(deps.readEgressTunnelController, MAIN_EDGE_EGRESS_TUNNEL_UNAVAILABLE, "The egress tunnel controller is not running."); }
 async function echo(deps: MainEdgeDeps, field: string, value: unknown, label: string): Promise<unknown> { const result = await deps.syncHostSettingsToBox({ [field]: value }); if (result == null) throw new SandHostSettingsUnreachableError(`Couldn't reach the computer to save ${label}.`); return result[field] ?? null; }
 function computerUseModel(deps: MainEdgeDeps): unknown { const stored = invoke(deps.agentPrefsStore, "getComputerUseModel"); const override = deps.getComputerUseModelOverride(); return resolveComputerUseModelSelection({ ...(isSandAgentModelSelection(stored) ? { storedModel: stored } : {}), ...(isSandAgentModelSelection(override) ? { overrideModel: override } : {}) }) ?? null; }
+async function inferenceRouterPayload(deps: MainEdgeDeps, settingsOverride?: UnknownRecord | null) {
+  const settings = settingsOverride ?? await deps.readHostSettingsFromBox().catch(() => ({} as UnknownRecord));
+  const provider = canonicalizeSandInferenceProvider(invoke(deps.settingsStore, "getInferenceProvider")) ?? defaultSandInferenceProvider();
+  const baseUrl = String(invoke(deps.settingsStore, "getOpenAiCompatibleBaseUrl") ?? "");
+  const model = String(invoke(deps.settingsStore, "getOpenAiCompatibleModel") ?? "");
+  return { provider, usage: settings.inferenceRouterUsage ?? invoke(deps.settingsStore, "getInferenceRouterUsage") ?? null, local: getLocalInferenceCliStatus(), localOpenAi: await probeOpenAiCompatibleRuntime({ baseUrl: baseUrl.length > 0 ? baseUrl : undefined, model: model.length > 0 ? model : undefined }) };
+}
+
 function parseAgentModel(value: unknown, requireNonWhitespaceId: boolean): { modelId: string; maxMode: boolean; parameters: { id: string; value: string }[] } | null {
   if (typeof value !== "object" || value == null || Array.isArray(value)) return null;
   const record = value as UnknownRecord;
@@ -112,8 +121,29 @@ export function createMainEdgeHandlers(deps: MainEdgeDeps): HandlerMap {
     getHostSidebarSections: async () => (await deps.readHostSettingsFromBox()).sidebarSections ?? null,
     setHostSidebarSections: (raw) => echo(deps, "sidebarSections", req(raw).sections, "sidebar sections"),
     getAvailableModels: () => deps.fetchAvailableModels(),
-    getInferenceRouter: async () => { const settings = await deps.readHostSettingsFromBox().catch(() => ({} as UnknownRecord)); const provider = invoke(deps.settingsStore, "getInferenceProvider"); return { provider: isSandInferenceProvider(provider) ? provider : "cursor", usage: settings.inferenceRouterUsage ?? invoke(deps.settingsStore, "getInferenceRouterUsage") ?? null, local: getLocalInferenceCliStatus() }; },
-    setInferenceRouter: async (raw) => { const provider = req(raw).provider; invariant(isSandInferenceProvider(provider), "Unknown inference provider."); invoke(deps.settingsStore, "setInferenceProvider", provider); const settings = await deps.syncHostSettingsToBox({ inferenceProvider: provider }).catch(() => null); return { provider, usage: settings?.inferenceRouterUsage ?? invoke(deps.settingsStore, "getInferenceRouterUsage") ?? null, local: getLocalInferenceCliStatus() }; },
+    getInferenceRouter: async () => inferenceRouterPayload(deps),
+    setInferenceRouter: async (raw) => {
+      const request = req(raw);
+      const provider = canonicalizeSandInferenceProvider(request.provider);
+      invariant(provider != null, "Unknown inference provider.");
+      invoke(deps.settingsStore, "setInferenceProvider", provider);
+      if (typeof request.baseUrl === "string") invoke(deps.settingsStore, "setOpenAiCompatibleBaseUrl", request.baseUrl);
+      if (typeof request.model === "string") invoke(deps.settingsStore, "setOpenAiCompatibleModel", request.model);
+      const openaiCompatibleBaseUrl = invoke(deps.settingsStore, "getOpenAiCompatibleBaseUrl") ?? "";
+      const openaiCompatibleModel = invoke(deps.settingsStore, "getOpenAiCompatibleModel") ?? "";
+      const settings = await deps.syncHostSettingsToBox({ inferenceProvider: provider, openaiCompatibleBaseUrl, openaiCompatibleModel }).catch(() => null);
+      return inferenceRouterPayload(deps, settings);
+    },
+    listLocalOpenAiModels: async (raw) => {
+      const request = req(raw);
+      invariant(typeof request.baseUrl === "string" && request.baseUrl.trim().length > 0, "An OpenAI-compatible endpoint is required.");
+      const model = typeof request.model === "string" ? request.model : String(invoke(deps.settingsStore, "getOpenAiCompatibleModel") ?? "");
+      return probeOpenAiCompatibleRuntime({
+        baseUrl: request.baseUrl,
+        apiKey: typeof request.apiKey === "string" ? request.apiKey : undefined,
+        model: model.length > 0 ? model : undefined,
+      });
+    },
     getBoxRuntime: async () => { const mode = invoke(deps.settingsStore, "getBoxRuntime"); invariant(isSandBoxRuntime(mode), "Unknown box runtime."); return { mode, status: await getLocalDockerStatus(String(Reflect.get(deps.settingsStore, "settingsPath"))) }; },
     setBoxRuntime: async (raw) => { const mode = req(raw).mode; invariant(isSandBoxRuntime(mode), "Unknown box runtime."); const settingsPath = String(Reflect.get(deps.settingsStore, "settingsPath")); invoke(deps.settingsStore, "setBoxRuntime", mode); try { if (mode === "local-docker") await startLocalDockerBox(settingsPath); else await stopLocalDockerBox(); } catch (error) { invoke(deps.settingsStore, "setBoxRuntime", mode === "local-docker" ? "remote" : "local-docker"); throw error; } invoke(deps.boxRecovery, "restartCoordinator"); return { mode, status: await getLocalDockerStatus(settingsPath) }; },
 

@@ -49,6 +49,7 @@ test("Router settings use the trusted backend and display recorded inference usa
   const coordinatorMain = await readFile(path.join(repoRoot, "source", "node-agent-coordinator", "main.ts"), "utf8");
   const mcpBridge = await readFile(path.join(repoRoot, "source", "node-agent-coordinator", "routed-mcp-bridge.ts"), "utf8");
   const localDocker = await readFile(path.join(repoRoot, "source", "electron-main", "box", "local-docker-host-connector.ts"), "utf8");
+  const localRuntime = await readFile(path.join(repoRoot, "source", "shared", "node", "openai-compatible-runtime.ts"), "utf8");
   assert.match(rendererPatch, /desktop\.agent\.getInferenceRouter\(\)/);
   assert.match(rendererPatch, /desktop\.agent\.setInferenceRouter\(n\)/);
   assert.match(rendererPatch, /desktop\.agent\.getBoxRuntime\(\)/);
@@ -67,7 +68,7 @@ test("Router settings use the trusted backend and display recorded inference usa
   assert.match(preload, /getInferenceRouter: \(\) => edge\("getInferenceRouter"\)/);
   assert.match(preload, /getBoxRuntime: \(\) => edge\("getBoxRuntime"\)/);
   assert.match(preload, /setBoxRuntime: \(mode: string\) => edge\("setBoxRuntime", \{ mode \}\)/);
-  assert.match(mainEdge, /syncHostSettingsToBox\(\{ inferenceProvider: provider \}\)/);
+  assert.match(mainEdge, /syncHostSettingsToBox\(\{ inferenceProvider: provider, openaiCompatibleBaseUrl, openaiCompatibleModel \}\)/);
   assert.match(mainEdge, /invoke\(deps\.settingsStore, "setInferenceProvider", provider\)/);
   assert.match(mainEdge, /return \{ provider, usage:/);
   assert.match(mainEdge, /invoke\(deps\.boxRecovery, "restartCoordinator"\)/);
@@ -97,6 +98,15 @@ test("Router settings use the trusted backend and display recorded inference usa
   assert.match(providers, /tools: mcpServerUrl == null \? \[\] : \["mcp__grok_bot_plugins__\*"\]/);
   assert.match(providers, /https:\/\/openrouter\.ai\/api\/v1/);
   assert.match(providers, /OpenRouter needs OPENROUTER_API_KEY/);
+  assert.match(providers, /ensureOpenAiCompatibleRuntime/);
+  assert.match(providers, /maxTokens: window/);
+  assert.match(localRuntime, /max_model_len/);
+  assert.match(localRuntime, /host\.docker\.internal/);
+  assert.match(mainEdge, /listLocalOpenAiModels/);
+  assert.match(mainEdge, /localOpenAi: await probeOpenAiCompatibleRuntime/);
+  assert.match(rendererPatch, /value:"local-openai"/);
+  assert.match(rendererPatch, /listLocalOpenAiModels/);
+  assert.match(preload, /listLocalOpenAiModels: \(payload: Record<string, unknown>\) => edge\("listLocalOpenAiModels", payload\)/);
   assert.match(cursorSession, /routedProvider !== "cursor"/);
   assert.match(cursorSession, /createProviderPromptSession\(routedProvider\)/);
   assert.match(cursorBackend, /routedProvider !== "cursor"/);

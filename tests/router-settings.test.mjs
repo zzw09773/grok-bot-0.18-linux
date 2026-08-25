@@ -17,10 +17,11 @@ async function loadRouterModule() {
 
 test("router provider preference defaults to Cursor and round-trips every provider", async () => {
   const router = await loadRouterModule();
-  assert.deepEqual(router.ROUTER_PROVIDERS.map(({ id }) => id), ["cursor", "claude-code", "codex", "openrouter"]);
+  assert.deepEqual(router.ROUTER_PROVIDERS.map(({ id }) => id), ["cursor", "claude-code", "codex", "openrouter", "local-openai"]);
   assert.equal(router.parseRouterProviderPreference(null), "cursor");
   assert.equal(router.parseRouterProviderPreference("not-json"), "cursor");
   assert.equal(router.parseRouterProviderPreference(JSON.stringify({ schemaVersion: 1, provider: "unknown" })), "cursor");
+  assert.equal(router.parseRouterProviderPreference(JSON.stringify({ schemaVersion: 1, provider: "vllm" })), "local-openai");
 
   let stored = null;
   const persistence = {
