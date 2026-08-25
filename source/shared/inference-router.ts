@@ -1,4 +1,4 @@
-export const SAND_INFERENCE_PROVIDERS = ["cursor", "claude-code", "codex", "openrouter"] as const;
+export const SAND_INFERENCE_PROVIDERS = ["cursor", "claude-code", "codex", "openrouter", "local-openai"] as const;
 export type SandInferenceProvider = (typeof SAND_INFERENCE_PROVIDERS)[number];
 
 export interface SandInferenceRouterUsageProvider {
@@ -23,7 +23,12 @@ export function defaultSandInferenceProvider(platform: NodeJS.Platform = process
   return platform === "linux" ? "claude-code" : "cursor";
 }
 
+export function canonicalizeSandInferenceProvider(value: unknown): SandInferenceProvider | undefined {
+  if (value === "vllm") return "local-openai";
+  return isSandInferenceProvider(value) ? value : undefined;
+}
+
 export function emptySandInferenceRouterUsage(): SandInferenceRouterUsage {
   const empty = (): SandInferenceRouterUsageProvider => ({ requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, lastUsedAt: null });
-  return { schemaVersion: 1, providers: { cursor: empty(), "claude-code": empty(), codex: empty(), openrouter: empty() } };
+  return { schemaVersion: 1, providers: { cursor: empty(), "claude-code": empty(), codex: empty(), openrouter: empty(), "local-openai": empty() } };
 }

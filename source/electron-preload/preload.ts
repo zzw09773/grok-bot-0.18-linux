@@ -261,7 +261,8 @@ export function createDesktopPreloadBridge(options: {
       setComputerUseModel: (model: unknown) => edge("setComputerUseModel", { model }),
       getAvailableModels: () => edge("getAvailableModels"),
       getInferenceRouter: () => edge("getInferenceRouter"),
-      setInferenceRouter: (provider: string) => edge("setInferenceRouter", { provider }),
+      setInferenceRouter: (payload: string | Record<string, unknown>) => edge("setInferenceRouter", typeof payload === "string" ? { provider: payload } : payload),
+      listLocalOpenAiModels: (payload: Record<string, unknown>) => edge("listLocalOpenAiModels", payload),
       getBoxRuntime: () => edge("getBoxRuntime"),
       setBoxRuntime: (mode: string) => edge("setBoxRuntime", { mode }),
       clientPersistence: {

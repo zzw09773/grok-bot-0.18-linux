@@ -1,4 +1,4 @@
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { TranscriptMirrorOffloadPool } from "./agent-isolation/transcript-mirror-offload.js";
 import type {
   CreateProductionRunnerRunStep,
@@ -116,6 +116,9 @@ import {
   type ShellTerminalWatchHost,
 } from "./runner/shell-terminal-watch.js";
 import { DEFAULT_SAND_SYSTEM_PROMPT } from "./runner/system-prompt.js";
+import { getSandRootDir } from "./host-paths.js";
+import { SandSettingsStore } from "../shared/node/settings/sand-settings-store.js";
+import { peekLocalOpenAiContextWindow } from "../shared/node/openai-compatible-runtime.js";
 import {
   createSystemPromptAssembly,
   type PromptSnapshotStore,
@@ -227,6 +230,17 @@ export interface ProductionBoxResourceOwner {
 }
 
 export type ProductionResourceAccessor = ResourceAccessor<RemoteExecManager>;
+
+const DEFAULT_AGENT_TOKEN_LIMIT = 200_000;
+
+function resolveProductionAgentTokenLimit(): number {
+  try {
+    if (new SandSettingsStore(join(getSandRootDir(), "settings.json")).getInferenceProvider() !== "local-openai") return DEFAULT_AGENT_TOKEN_LIMIT;
+    return peekLocalOpenAiContextWindow() ?? DEFAULT_AGENT_TOKEN_LIMIT;
+  } catch {
+    return DEFAULT_AGENT_TOKEN_LIMIT;
+  }
+}
 
 export function createPerTurnResourceAccessor(
   owner: ProductionBoxResourceOwner,
@@ -2514,7 +2528,7 @@ export function createHostRunnerComposition<Runner extends ProductionSessionBoun
             turn,
             staticConfig: {
               modelId: staticModelId,
-              agentTokenLimit: 200_000,
+              agentTokenLimit: resolveProductionAgentTokenLimit(),
               conversationId: session.id,
               isBoxScopedSubagent: false,
               isSubagentRunner: false,

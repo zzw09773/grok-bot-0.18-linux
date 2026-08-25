@@ -9,6 +9,7 @@ import { jsonSchema, streamText, tool, type CoreMessage, type LanguageModelV1, t
 import { BasePromptBuilder, BasePromptExecutor } from "../../../packages/chat-inference/base.js";
 import type { SandInferenceProvider } from "../../../shared/inference-router.js";
 import { resolveClaudeCodeCliPath } from "../../../shared/node/inference-router-local.js";
+import { ensureOpenAiCompatibleRuntime, peekOpenAiCompatibleRuntime, LOCAL_OPENAI_API_KEY_SECRET } from "../../../shared/node/openai-compatible-runtime.js";
 import { getSandRootDir } from "../../host-paths.js";
 import { SandSettingsStore } from "../../../shared/node/settings/sand-settings-store.js";
 import { getBoxSecretsStorePath } from "../secrets/secrets-service.js";
@@ -244,6 +245,57 @@ function toToolSet(definitions: readonly Loose[] | undefined, executeTool?: Rout
   return Object.keys(tools).length === 0 ? undefined : tools;
 }
 
+function localOpenAiCredential(): string {
+  const value = process.env.SAND_LOCAL_OPENAI_API_KEY?.trim() || process.env.SAND_VLLM_API_KEY?.trim() || persistedSecrets()[LOCAL_OPENAI_API_KEY_SECRET]?.trim() || persistedSecrets().LOCAL_OPENAI_API_KEY?.trim();
+  return value && value.length > 0 ? value : "local";
+}
+
+function localOpenAiSettings(): { baseUrl: string; model: string } {
+  const store = new SandSettingsStore(join(getSandRootDir(), "settings.json"));
+  const baseUrl = process.env.SAND_LOCAL_OPENAI_BASE_URL?.trim() || store.getOpenAiCompatibleBaseUrl()?.trim() || "";
+  const model = process.env.SAND_LOCAL_OPENAI_MODEL?.trim() || store.getOpenAiCompatibleModel()?.trim() || "";
+  if (baseUrl.length === 0) throw new Error("Add an OpenAI-compatible endpoint in Settings → Router.");
+  if (model.length === 0) throw new Error("Load models from the endpoint, then select one in Settings → Router.");
+  return { baseUrl, model };
+}
+
+function localOpenAiExecutor(messages: readonly ProviderMessage[], invocationId: string, definitions?: readonly Loose[], executeTool?: RoutedToolExecutor, onUsage?: (usage: UsageRecord) => void) {
+  const usage = deferred<{ promptTokens: number; completionTokens: number; totalTokens: number }>();
+  const extendedUsage = deferred<{ inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; maxTokens: number }>();
+  const resultResponse = deferred<ReturnType<typeof response>>();
+  const metadata = deferred<Record<string, unknown>>();
+  const fullStream = (async function* () {
+    try {
+      const configured = localOpenAiSettings();
+      const runtime = await ensureOpenAiCompatibleRuntime({ baseUrl: configured.baseUrl, apiKey: localOpenAiCredential(), model: configured.model });
+      const id = runtime.modelId ?? configured.model;
+      const model: LanguageModelV1 = createOpenAI({
+        apiKey: localOpenAiCredential(),
+        baseURL: runtime.openaiBaseUrl,
+        compatibility: "compatible",
+        name: "local-openai",
+      }).chat(id as any);
+      const tools = toToolSet(definitions, executeTool);
+      const result = streamText({ model, system: GROK_ROUTER_SYSTEM_PROMPT, messages: messages as CoreMessage[], ...(tools === undefined ? {} : { tools }), toolCallStreaming: true, maxSteps: tools === undefined ? 1 : 8 });
+      let text = "";
+      for await (const event of result.fullStream) {
+        if (event.type === "text-delta" && typeof event.textDelta === "string") text += event.textDelta;
+        yield event;
+      }
+      const tokenUsage = await result.usage;
+      const window = runtime.contextWindow ?? 0;
+      const basic = { promptTokens: tokenUsage.promptTokens, completionTokens: tokenUsage.completionTokens, totalTokens: tokenUsage.promptTokens + tokenUsage.completionTokens };
+      const extended = { inputTokens: tokenUsage.promptTokens, outputTokens: tokenUsage.completionTokens, cacheReadTokens: 0, cacheWriteTokens: 0, maxTokens: window };
+      onUsage?.({ inputTokens: extended.inputTokens, outputTokens: extended.outputTokens, cacheReadTokens: 0, cacheWriteTokens: 0 });
+      usage.resolve(basic);
+      extendedUsage.resolve(extended);
+      metadata.resolve({ localOpenAi: { baseUrl: runtime.openaiBaseUrl, modelId: id, contextWindow: runtime.contextWindow, source: runtime.source } });
+      resultResponse.resolve(response(text, invocationId, id));
+    } catch (error) { usage.reject(error); extendedUsage.reject(error); metadata.reject(error); resultResponse.reject(error); throw error; }
+  })();
+  return { fullStream, response: resultResponse.promise, usage: usage.promise, extendedUsage: extendedUsage.promise, providerMetadata: metadata.promise, invocationId: Promise.resolve(invocationId) };
+}
+
 function openRouterExecutor(messages: readonly ProviderMessage[], invocationId: string, definitions?: readonly Loose[], executeTool?: RoutedToolExecutor, onUsage?: (usage: UsageRecord) => void) {
   const id = process.env.SAND_OPENROUTER_MODEL?.trim() || "openai/gpt-5.2";
   const model: LanguageModelV1 = createOpenAI({ apiKey: openRouterCredential(), baseURL: "https://openrouter.ai/api/v1", compatibility: "compatible", name: "openrouter", headers: { "HTTP-Referer": "https://github.com/grok-bot-reconstructed", "X-Title": "Grok Bot Reconstructed" } }).chat(id as any);
@@ -259,12 +311,26 @@ class ProviderPromptExecutor extends BasePromptExecutor<ProviderMessage> {
   stream(_ctx: unknown, invocationId = crypto.randomUUID(), definitions?: readonly Loose[]) {
     if (this.provider === "codex") return codexExecutor(this.getMessages(), invocationId, definitions, undefined, this.onUsage);
     if (this.provider === "claude-code") return claudeExecutor(this.getMessages(), invocationId, this.onUsage);
+    if (this.provider === "local-openai") return localOpenAiExecutor(this.getMessages(), invocationId, definitions, undefined, this.onUsage);
     return openRouterExecutor(this.getMessages(), invocationId, definitions, undefined, this.onUsage);
   }
 }
 
 export function createProviderPromptSession(provider: RoutedProvider): { getModelId(): string; getExecutor(state?: unknown): PromptExecutor } {
-  const modelId = provider === "codex" ? configuredCodexModel() : provider === "claude-code" ? "claude-code" : process.env.SAND_OPENROUTER_MODEL?.trim() || "openai/gpt-5.2";
+  if (provider === "local-openai") {
+    try {
+      const configured = localOpenAiSettings();
+      void ensureOpenAiCompatibleRuntime({ baseUrl: configured.baseUrl, apiKey: localOpenAiCredential(), model: configured.model });
+    } catch { /* endpoint or model not saved yet */ }
+  }
+  const cached = peekOpenAiCompatibleRuntime();
+  const modelId = provider === "codex"
+    ? configuredCodexModel()
+    : provider === "claude-code"
+      ? "claude-code"
+      : provider === "local-openai"
+        ? process.env.SAND_LOCAL_OPENAI_MODEL?.trim() || cached?.modelId || "local-openai"
+        : process.env.SAND_OPENROUTER_MODEL?.trim() || "openai/gpt-5.2";
   return { getModelId: () => modelId, getExecutor: state => new ProviderPromptExecutor(provider, Array.isArray(state) ? state as ProviderMessage[] : undefined, usage => recordRoutedUsage(provider, usage)) };
 }
 
@@ -280,7 +346,9 @@ export async function runRoutedProviderText(provider: RoutedProvider, messages: 
     ? codexExecutor(messages, invocationId, options?.tools, options?.executeTool, onUsage)
     : provider === "claude-code"
       ? claudeExecutor(messages, invocationId, onUsage, options?.mcpServerUrl)
-      : openRouterExecutor(messages, invocationId, options?.tools, options?.executeTool, onUsage);
+      : provider === "local-openai"
+        ? localOpenAiExecutor(messages, invocationId, options?.tools, options?.executeTool, onUsage)
+        : openRouterExecutor(messages, invocationId, options?.tools, options?.executeTool, onUsage);
   let text = "";
   for await (const event of result.fullStream) {
     if (event.type === "text-delta" && typeof event.textDelta === "string") {
